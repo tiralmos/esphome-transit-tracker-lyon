@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "esphome/core/component.h"
+#include "esphome/core/defines.h"
 #include "esphome/components/display/display.h"
 #include "esphome/components/font/font.h"
 #include "esphome/components/time/real_time_clock.h"
@@ -89,6 +90,12 @@ class TransitTracker : public Component {
     // "latitude,longitude" of the place whose weather to show
     void set_weather_location_from_text(const std::string &text);
 
+    // What the display shows and how it is set up, as JSON, for the
+    // configurator. Served at GET /transit-tracker/status when the web server
+    // is on. Built in loop() (the web server runs in its own task), so it is
+    // empty until the first request has been seen; callers retry then.
+    std::string get_status_json();
+
   protected:
     static constexpr int scroll_speed = 10; // pixels/second
     static constexpr int idle_time_left = 5000;
@@ -143,6 +150,19 @@ class TransitTracker : public Component {
     time::RealTimeClock *rtc_{nullptr};
 
     WebSocketClient ws_client_;
+
+    // The message drawn instead of the rows, or nullptr when rows are drawn.
+    // Needs state_.mutex.
+    const char *screen_message_() const;
+    // The name a transit row's badge shows without an upcoming trip
+    std::string fallback_route_name_(const Row &row, Color &color) const;
+    void build_status_();
+
+    std::mutex status_mutex_;
+    std::string status_json_;
+    // millis() of the last status request (0: none yet)
+    std::atomic<uint32_t> status_requested_at_{0};
+    uint32_t status_built_at_ = 0;
 
     void handle_message_(const std::string &payload);
     void send_subscribe_();

@@ -23,6 +23,12 @@ class Localization {
     void set_minutes_short_string(const std::string &minutes_short_string) { minutes_short_string_ = minutes_short_string; }
     void set_hours_short_string(const std::string &hours_short_string) { hours_short_string_ = hours_short_string; }
 
+    UnitDisplay get_unit_display() const { return unit_display_; }
+    const std::string &get_now_string() const { return now_string_; }
+    const std::string &get_minutes_long_string() const { return minutes_long_string_; }
+    const std::string &get_minutes_short_string() const { return minutes_short_string_; }
+    const std::string &get_hours_short_string() const { return hours_short_string_; }
+
   protected:
     UnitDisplay unit_display_ = UNIT_DISPLAY_LONG;
     std::string now_string_ = "Now";

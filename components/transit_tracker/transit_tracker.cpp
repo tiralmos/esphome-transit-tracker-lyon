@@ -2,6 +2,7 @@
 #include "string_utils.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
@@ -14,6 +15,9 @@
 #include "esphome/core/application.h"
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/network/util.h"
+#ifdef USE_WEBSERVER
+#include "esphome/components/web_server_base/web_server_base.h"
+#endif
 
 namespace esphome {
 namespace transit_tracker {
@@ -27,6 +31,10 @@ static constexpr unsigned long HEARTBEAT_TIMEOUT_MS = 60000;
 // They come sorted, and each transit row picks the next one of its line.
 static constexpr int SCHEDULE_LIMIT = 20;
 static constexpr int ICON_COUNT_GAP = 1;
+// The status JSON is rebuilt this often while requested, and dropped when
+// nobody asked for it for a while
+static constexpr uint32_t STATUS_REFRESH_MS = 1000;
+static constexpr uint32_t STATUS_KEEP_MS = 30000;
 // Between the groups of a bike row, and between the groups and the name
 static constexpr int GROUP_GAP = 2;
 static constexpr int NAME_GAP = 3;
@@ -184,7 +192,42 @@ static std::string trim(const std::string &s) {
   return s.substr(start, end - start + 1);
 }
 
+#ifdef USE_WEBSERVER
+// GET /transit-tracker/status: what the display shows and how it is set up
+class StatusHandler : public AsyncWebHandler {
+ public:
+  explicit StatusHandler(TransitTracker *parent) : parent_(parent) {}
+
+  bool canHandle(AsyncWebServerRequest *request) const override {
+    if (request->method() != HTTP_GET) {
+      return false;
+    }
+    char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
+    return request->url_to(url_buf) == "/transit-tracker/status";
+  }
+
+  void handleRequest(AsyncWebServerRequest *request) override {
+    std::string status = this->parent_->get_status_json();
+    if (status.empty()) {
+      // Built in the main loop within a second; ask again
+      request->send(503, "application/json", "{\"pending\":true}");
+      return;
+    }
+    request->send(200, "application/json", status.c_str());
+  }
+
+ protected:
+  TransitTracker *parent_;
+};
+#endif
+
 void TransitTracker::setup() {
+#ifdef USE_WEBSERVER
+  if (web_server_base::global_web_server_base != nullptr) {
+    web_server_base::global_web_server_base->add_handler(new StatusHandler(this));  // NOLINT
+  }
+#endif
+
   this->ws_client_.set_on_message([this](const std::string &payload) {
     this->handle_message_(payload);
   });
@@ -247,6 +290,21 @@ void TransitTracker::setup() {
 void TransitTracker::loop() {
   if (millis() - this->last_slot_check_ >= 1000) {
     this->update_active_slot_();
+  }
+
+  // Keep the status fresh while someone asks for it, and free it after
+  uint32_t requested_at = this->status_requested_at_.load();
+  if (requested_at != 0) {
+    uint32_t now = millis();
+    if (now - requested_at < STATUS_KEEP_MS) {
+      if (this->status_built_at_ == 0 || now - this->status_built_at_ >= STATUS_REFRESH_MS) {
+        this->build_status_();
+      }
+    } else if (this->status_built_at_ != 0) {
+      std::lock_guard<std::mutex> lock(this->status_mutex_);
+      this->status_json_ = std::string();
+      this->status_built_at_ = 0;
+    }
   }
 
   if (this->pending_subscribe_.exchange(false)) {
@@ -1073,14 +1131,7 @@ int TransitTracker::draw_transit_row_(const Row &row, const Trip *trip, int y_of
     route_name = trip->route_name;
     route_color = trip->route_color;
   } else {
-    auto style = this->route_styles_.find(row.route_id);
-    if (style != this->route_styles_.end()) {
-      route_name = style->second.name;
-      route_color = style->second.color;
-    } else {
-      auto colon = row.route_id.find(':');
-      route_name = colon == std::string::npos ? row.route_id : row.route_id.substr(colon + 1);
-    }
+    route_name = this->fallback_route_name_(row, route_color);
   }
 
   int route_width;
@@ -1411,6 +1462,230 @@ void HOT TransitTracker::draw_schedule() {
     this->draw_row_(i, y_offset, nominal_font_height, uptime, rtc_now, false, scroll_cycle_duration);
     y_offset += nominal_font_height;
   }
+}
+
+std::string TransitTracker::fallback_route_name_(const Row &row, Color &color) const {
+  auto style = this->route_styles_.find(row.route_id);
+  if (style != this->route_styles_.end()) {
+    color = style->second.color;
+    return style->second.name;
+  }
+  auto colon = row.route_id.find(':');
+  return colon == std::string::npos ? row.route_id : row.route_id.substr(colon + 1);
+}
+
+const char *TransitTracker::screen_message_() const {
+  // Same checks, in the same order, as draw_schedule()
+  if (!esphome::network::is_connected()) {
+    return "Waiting for network";
+  }
+  if (this->base_url_.empty()) {
+    return "No base URL set";
+  }
+  bool has_any_rows = false;
+  for (const auto &slot : this->slots_) {
+    has_any_rows = has_any_rows || !slot.rows.empty();
+  }
+  if (!has_any_rows) {
+    return "No rows configured";
+  }
+  bool time_valid = this->rtc_ != nullptr && this->rtc_->now().is_valid();
+  if (this->rows_.empty()) {
+    // An empty message: the display is dark (no time slot active)
+    return time_valid ? "" : "Waiting for time sync";
+  }
+  bool has_transit_rows = this->has_transit_rows_();
+  bool has_bike_rows = this->has_bike_rows_();
+  if (has_transit_rows && !time_valid) {
+    return "Waiting for time sync";
+  }
+  if (this->status_has_error()) {
+    return "Error loading data";
+  }
+  if (!this->has_ever_connected_.load() || (has_transit_rows && !this->state_.has_schedule_update) ||
+      (has_bike_rows && !this->state_.has_stations_update)) {
+    return "Loading...";
+  }
+  return nullptr;
+}
+
+static uint32_t color_to_hex(const Color &color) {
+  return (static_cast<uint32_t>(color.r) << 16) | (static_cast<uint32_t>(color.g) << 8) | color.b;
+}
+
+static const char *alert_level_name(AlertLevel level) {
+  switch (level) {
+    case AlertLevel::SEVERE:
+      return "severe";
+    case AlertLevel::WARNING:
+      return "warning";
+    default:
+      return "info";
+  }
+}
+
+static std::string slot_time(int minute) {
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%02d:%02d", (minute / 60) % 100, minute % 60);
+  return buf;
+}
+
+std::string TransitTracker::get_status_json() {
+  this->status_requested_at_ = std::max<uint32_t>(1, millis());
+  std::lock_guard<std::mutex> lock(this->status_mutex_);
+  return this->status_json_;
+}
+
+void TransitTracker::build_status_() {
+  bool time_valid = this->rtc_ != nullptr && this->rtc_->now().is_valid();
+  uint rtc_now = time_valid ? this->rtc_->now().timestamp : 0;
+
+  std::string status;
+  {
+    std::lock_guard<std::mutex> lock(this->state_.mutex);
+    status = json::build_json([this, time_valid, rtc_now](JsonObject root) {
+      root["name"] = App.get_name();
+      root["friendly_name"] = App.get_friendly_name();
+#ifdef ESPHOME_PROJECT_VERSION
+      root["firmware_version"] = ESPHOME_PROJECT_VERSION;
+#endif
+      root["esphome_version"] = ESPHOME_VERSION;
+      root["uptime"] = millis() / 1000;
+      root["time"] = time_valid ? static_cast<uint32_t>(rtc_now) : 0;
+      root["connected"] = this->is_connected();
+      root["base_url"] = this->base_url_;
+      root["feed_code"] = this->feed_code_;
+
+      // What the screen shows: a message, or the rows below
+      const char *message = this->screen_message_();
+      if (message != nullptr) {
+        root["message"] = message;
+      }
+
+      auto options = root["options"].to<JsonObject>();
+      options["limit"] = this->limit_;
+      options["header_text"] = this->header_text_;
+      options["scroll_names"] = this->scroll_names_;
+      options["display_departure_times"] = this->display_departure_times_;
+      switch (this->localization_.get_unit_display()) {
+        case UNIT_DISPLAY_LONG:
+          options["unit_display"] = "long";
+          break;
+        case UNIT_DISPLAY_SHORT:
+          options["unit_display"] = "short";
+          break;
+        default:
+          options["unit_display"] = "none";
+          break;
+      }
+      auto strings = options["time_strings"].to<JsonObject>();
+      strings["now"] = this->localization_.get_now_string();
+      strings["min_long"] = this->localization_.get_minutes_long_string();
+      strings["min_short"] = this->localization_.get_minutes_short_string();
+      strings["hours_short"] = this->localization_.get_hours_short_string();
+      options["realtime_color"] = color_to_hex(this->realtime_color_);
+      options["show_alerts"] = this->show_alerts_;
+      options["temperature_logo"] = this->temperature_logo_;
+      options["show_weather"] = this->show_weather_;
+
+      if (this->state_.has_weather) {
+        auto weather = root["weather"].to<JsonObject>();
+        weather["temperature"] = this->state_.temperature;
+        weather["kind"] = this->state_.weather_kind;
+        weather["is_day"] = this->state_.is_day;
+      }
+
+      // The settings: every row, time slots included, and the custom names
+      root["rows_text"] = this->rows_text_;
+      auto names = root["row_names"].to<JsonObject>();
+      for (const auto &name : this->row_names_) {
+        names[name.first] = name.second;
+      }
+      auto slots = root["slots"].to<JsonArray>();
+      for (const auto &slot : this->slots_) {
+        auto entry = slots.add<JsonObject>();
+        if (!slot.is_default) {
+          entry["from"] = slot_time(slot.start_minute);
+          entry["to"] = slot_time(slot.end_minute);
+        }
+        entry["rows"] = slot.rows.size();
+      }
+      root["active_slot"] = this->active_slot_;
+
+      // The rows on screen now, with what each one shows
+      int max_rows = this->header_text_.empty() ? this->limit_ : this->limit_ - 1;
+      int row_count = std::max(0, std::min<int>(max_rows, this->rows_.size()));
+      root["active_rows"] = this->rows_.size();
+      auto rows = root["rows"].to<JsonArray>();
+      for (int i = 0; i < row_count; i++) {
+        const Row &row = this->rows_[i];
+        auto entry = rows.add<JsonObject>();
+        const std::string *custom_name = this->custom_name_(row.id);
+
+        if (row.type == RowType::BIKE) {
+          entry["kind"] = "bike";
+          entry["station_id"] = row.id;
+          auto it = this->state_.stations.find(row.id);
+          const Station *station = it == this->state_.stations.end() ? nullptr : &it->second;
+          if (custom_name != nullptr) {
+            entry["name"] = *custom_name;
+          } else if (station != nullptr) {
+            entry["name"] = this->abbreviate_(station->name);
+          } else {
+            entry["name"] = "Station not found";
+          }
+          if (station != nullptr) {
+            auto data = entry["station"].to<JsonObject>();
+            data["docks"] = station->docks_available;
+            data["mechanical"] = station->mechanical_available;
+            data["electric"] = station->electric_available;
+            data["renting"] = station->is_renting;
+            data["returning"] = station->is_returning;
+          }
+          continue;
+        }
+
+        entry["kind"] = "transit";
+        entry["route_id"] = row.route_id;
+        entry["stop_id"] = row.stop_id;
+        entry["time_offset"] = row.time_offset;
+        Color route_color = this->default_route_color_;
+        entry["route_name"] = this->fallback_route_name_(row, route_color);
+        entry["route_color"] = color_to_hex(route_color);
+        if (custom_name != nullptr) {
+          entry["custom_name"] = *custom_name;
+        }
+
+        const Trip *trip = time_valid ? this->trip_for_row_(i, rtc_now) : nullptr;
+        if (trip != nullptr) {
+          auto data = entry["trip"].to<JsonObject>();
+          data["route_name"] = trip->route_name;
+          data["route_color"] = color_to_hex(trip->route_color);
+          data["headsign"] = trip->headsign;
+          data["arrival_time"] = static_cast<int64_t>(trip->arrival_time);
+          data["departure_time"] = static_cast<int64_t>(trip->departure_time);
+          data["realtime"] = trip->is_realtime;
+        }
+
+        if (this->show_alerts_) {
+          auto alerts = entry["alerts"].to<JsonArray>();
+          for (const auto &alert : this->state_.alerts) {
+            if (std::find(alert.route_ids.begin(), alert.route_ids.end(), row.route_id) == alert.route_ids.end()) {
+              continue;
+            }
+            auto data = alerts.add<JsonObject>();
+            data["level"] = alert_level_name(alert.level);
+            data["text"] = alert.text;
+            data["upcoming"] = alert.upcoming;
+          }
+        }
+      }
+    });
+  }
+
+  std::lock_guard<std::mutex> lock(this->status_mutex_);
+  this->status_json_ = std::move(status);
+  this->status_built_at_ = std::max<uint32_t>(1, millis());
 }
 
 }  // namespace transit_tracker
