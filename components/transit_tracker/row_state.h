@@ -89,6 +89,8 @@ class Alert {
     AlertLevel level;
     // One short line: the alert's title and first sentence
     std::string text;
+    // Announced but not in effect yet (e.g. works starting tomorrow)
+    bool upcoming = false;
 };
 
 class TrackerState {
@@ -100,7 +102,8 @@ class TrackerState {
     bool has_schedule_update = false;
     bool has_stations_update = false;
 
-    // Active alerts for the transit rows' lines, most severe first
+    // Alerts for the transit rows' lines: in effect first, most severe
+    // first, then upcoming ones
     std::vector<Alert> alerts;
 
     bool has_weather = false;
