@@ -199,14 +199,32 @@ class StatusHandler : public AsyncWebHandler {
   explicit StatusHandler(TransitTracker *parent) : parent_(parent) {}
 
   bool canHandle(AsyncWebServerRequest *request) const override {
-    if (request->method() != HTTP_GET) {
-      return false;
-    }
     char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
-    return request->url_to(url_buf) == "/transit-tracker/status";
+    auto url = request->url_to(url_buf);
+    if (request->method() == HTTP_GET) {
+      return url == "/transit-tracker/status";
+    }
+    return request->method() == HTTP_POST && url == "/transit-tracker/settings";
   }
 
   void handleRequest(AsyncWebServerRequest *request) override {
+    if (request->method() == HTTP_POST) {
+      // POST /transit-tracker/settings, form fields id and value (value
+      // "press" for a button, "ON"/"OFF" for a switch)
+      auto *id = request->getParam("id");
+      auto *value = request->getParam("value");
+      if (id == nullptr || value == nullptr) {
+        request->send(400, "text/plain", "Expected the fields id and value");
+        return;
+      }
+      if (!this->parent_->queue_setting_change(id->value(), value->value())) {
+        request->send(404, "text/plain", "No such setting, or a value it doesn't take");
+        return;
+      }
+      request->send(200, "application/json", "{\"ok\":true}");
+      return;
+    }
+
     std::string status = this->parent_->get_status_json();
     if (status.empty()) {
       // Built in the main loop within a second; ask again
@@ -1530,6 +1548,62 @@ static std::string slot_time(int minute) {
   return buf;
 }
 
+bool TransitTracker::queue_setting_change(const std::string &key, const std::string &value) {
+  // The lists are filled before setup and never change, so reading them
+  // from the web server's task is safe; the change itself runs in loop().
+  // Deferred calls run in the order they were queued.
+#ifdef USE_TEXT
+  for (const auto &setting : this->text_settings_) {
+    if (setting.first == key) {
+      if (value.size() > 255) {
+        return false;
+      }
+      auto *text = setting.second;
+      this->defer([text, value]() { text->make_call().set_value(value).perform(); });
+      return true;
+    }
+  }
+#endif
+#ifdef USE_SELECT
+  for (const auto &setting : this->select_settings_) {
+    if (setting.first == key) {
+      auto *select = setting.second;
+      this->defer([select, value]() { select->make_call().set_option(value).perform(); });
+      return true;
+    }
+  }
+#endif
+#ifdef USE_SWITCH
+  for (const auto &setting : this->switch_settings_) {
+    if (setting.first == key) {
+      if (value != "ON" && value != "OFF") {
+        return false;
+      }
+      auto *sw = setting.second;
+      bool on = value == "ON";
+      this->defer([sw, on]() {
+        if (on) {
+          sw->turn_on();
+        } else {
+          sw->turn_off();
+        }
+      });
+      return true;
+    }
+  }
+#endif
+#ifdef USE_BUTTON
+  for (const auto &setting : this->button_settings_) {
+    if (setting.first == key) {
+      auto *button = setting.second;
+      this->defer([button]() { button->press(); });
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
 std::string TransitTracker::get_status_json() {
   this->status_requested_at_ = std::max<uint32_t>(1, millis());
   std::lock_guard<std::mutex> lock(this->status_mutex_);
@@ -1594,6 +1668,25 @@ void TransitTracker::build_status_() {
         weather["kind"] = this->state_.weather_kind;
         weather["is_day"] = this->state_.is_day;
       }
+
+      // Every setting the configurator can change, by ID
+      auto settings = root["settings"].to<JsonObject>();
+#ifdef USE_TEXT
+      for (const auto &setting : this->text_settings_) {
+        settings[setting.first] = setting.second->state;
+      }
+#endif
+#ifdef USE_SELECT
+      for (const auto &setting : this->select_settings_) {
+        auto option = setting.second->current_option();
+        settings[setting.first] = std::string(option.c_str(), option.size());
+      }
+#endif
+#ifdef USE_SWITCH
+      for (const auto &setting : this->switch_settings_) {
+        settings[setting.first] = setting.second->state ? "ON" : "OFF";
+      }
+#endif
 
       // The settings: every row, time slots included, and the custom names
       root["rows_text"] = this->rows_text_;

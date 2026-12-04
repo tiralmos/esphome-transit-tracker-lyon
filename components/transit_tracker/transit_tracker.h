@@ -11,6 +11,19 @@
 #include "esphome/components/font/font.h"
 #include "esphome/components/time/real_time_clock.h"
 
+#ifdef USE_TEXT
+#include "esphome/components/text/text.h"
+#endif
+#ifdef USE_SELECT
+#include "esphome/components/select/select.h"
+#endif
+#ifdef USE_SWITCH
+#include "esphome/components/switch/switch.h"
+#endif
+#ifdef USE_BUTTON
+#include "esphome/components/button/button.h"
+#endif
+
 #include "localization.h"
 #include "row_state.h"
 #include "websocket_client.h"
@@ -96,6 +109,24 @@ class TransitTracker : public Component {
     // empty until the first request has been seen; callers retry then.
     std::string get_status_json();
 
+    // Settings the configurator can read (in the status) and change over the
+    // network (POST /transit-tracker/settings), by their ID in the YAML
+#ifdef USE_TEXT
+    void add_text_setting(const std::string &key, text::Text *text) { text_settings_.emplace_back(key, text); }
+#endif
+#ifdef USE_SELECT
+    void add_select_setting(const std::string &key, select::Select *select) { select_settings_.emplace_back(key, select); }
+#endif
+#ifdef USE_SWITCH
+    void add_switch_setting(const std::string &key, switch_::Switch *sw) { switch_settings_.emplace_back(key, sw); }
+#endif
+#ifdef USE_BUTTON
+    void add_button_setting(const std::string &key, button::Button *button) { button_settings_.emplace_back(key, button); }
+#endif
+    // From the web server's task: queues the change for the main loop, in
+    // order. Returns false if there is no such setting (or the value is wrong).
+    bool queue_setting_change(const std::string &key, const std::string &value);
+
   protected:
     static constexpr int scroll_speed = 10; // pixels/second
     static constexpr int idle_time_left = 5000;
@@ -157,6 +188,19 @@ class TransitTracker : public Component {
     // The name a transit row's badge shows without an upcoming trip
     std::string fallback_route_name_(const Row &row, Color &color) const;
     void build_status_();
+
+#ifdef USE_TEXT
+    std::vector<std::pair<std::string, text::Text *>> text_settings_;
+#endif
+#ifdef USE_SELECT
+    std::vector<std::pair<std::string, select::Select *>> select_settings_;
+#endif
+#ifdef USE_SWITCH
+    std::vector<std::pair<std::string, switch_::Switch *>> switch_settings_;
+#endif
+#ifdef USE_BUTTON
+    std::vector<std::pair<std::string, button::Button *>> button_settings_;
+#endif
 
     std::mutex status_mutex_;
     std::string status_json_;
