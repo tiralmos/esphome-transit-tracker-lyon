@@ -50,6 +50,7 @@ CONF_REALTIME_COLOR = "realtime_color"
 CONF_DOCKS_COLOR = "docks_color"
 CONF_MECHANICAL_COLOR = "mechanical_color"
 CONF_ELECTRIC_COLOR = "electric_color"
+CONF_SETTINGS = "settings"
 
 
 def validate_ws_url(value):
@@ -194,6 +195,25 @@ CONFIG_SCHEMA = cv.All(
                     }
                 )
             ),
+            # Template text, select, switch and button entities the
+            # configurator can read and change over the network (needs the
+            # web server), by their ID
+            cv.Optional(CONF_SETTINGS, default={}): cv.Schema(
+                {
+                    cv.Optional("texts", default=[]): cv.ensure_list(
+                        cv.use_id(cg.esphome_ns.namespace("text").class_("Text"))
+                    ),
+                    cv.Optional("selects", default=[]): cv.ensure_list(
+                        cv.use_id(cg.esphome_ns.namespace("select").class_("Select"))
+                    ),
+                    cv.Optional("switches", default=[]): cv.ensure_list(
+                        cv.use_id(cg.esphome_ns.namespace("switch_").class_("Switch"))
+                    ),
+                    cv.Optional("buttons", default=[]): cv.ensure_list(
+                        cv.use_id(cg.esphome_ns.namespace("button").class_("Button"))
+                    ),
+                }
+            ),
             cv.Optional(CONF_HEADERS): cv.ensure_list(
                 cv.Schema(
                     {
@@ -296,6 +316,11 @@ async def to_code(config):
 
     if CONF_ELECTRIC_COLOR in config:
         cg.add(var.set_electric_color(await cg.get_variable(config[CONF_ELECTRIC_COLOR])))
+
+    for key, kind in (("texts", "text"), ("selects", "select"), ("switches", "switch"), ("buttons", "button")):
+        for setting_id in config[CONF_SETTINGS][key]:
+            entity = await cg.get_variable(setting_id)
+            cg.add(getattr(var, f"add_{kind}_setting")(setting_id.id, entity))
 
     await cg.register_component(var, config)
 
