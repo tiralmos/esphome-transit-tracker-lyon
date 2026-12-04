@@ -131,8 +131,10 @@ static Color temperature_color(int celsius) {
   return Color(0xE4022E);                    // Vélo'v red
 }
 
-static Color alert_color(AlertLevel level) {
-  switch (level) {
+static Color alert_color(const Alert &alert) {
+  // Not in effect yet: green, whatever its level
+  if (alert.upcoming) return Color(0x2ECC40);
+  switch (alert.level) {
     case AlertLevel::SEVERE: return Color(0xFF3B30);
     case AlertLevel::WARNING: return Color(0xFFD200);
     default: return Color(0x8FD8FF);
@@ -546,6 +548,8 @@ void TransitTracker::handle_message_(const std::string &payload) {
                       : level == "warning" ? AlertLevel::WARNING
                                            : AlertLevel::INFO;
         alert.text = item["text"].as<std::string>();
+        // Older APIs don't send it: everything they send is in effect
+        alert.upcoming = item["upcoming"] | false;
         new_alerts.push_back(std::move(alert));
       }
 
@@ -1126,8 +1130,9 @@ int TransitTracker::draw_transit_row_(const Row &row, const Trip *trip, int y_of
     name_color = this->unavailable_color_;
   }
 
-  // Alerts for this line: a "!" in the color of the worst one, and now and
-  // then the alert itself in place of the name, scrolling once
+  // Alerts for this line: a "!" in the color of the worst one in effect (green
+  // when they are all upcoming), and now and then the alert itself in place
+  // of the name, scrolling once
   std::vector<const Alert *> alerts;
   if (this->show_alerts_) {
     for (const auto &alert : this->state_.alerts) {
@@ -1139,7 +1144,7 @@ int TransitTracker::draw_transit_row_(const Row &row, const Trip *trip, int y_of
 
   if (!alerts.empty()) {
     if (!no_draw) {
-      this->display_->print(route_width + 2, y_offset, this->font_, alert_color(alerts[0]->level),
+      this->display_->print(route_width + 2, y_offset, this->font_, alert_color(*alerts[0]),
                             display::TextAlign::TOP_LEFT, "!");
     }
     name_clipping_start = route_width + 5;
@@ -1173,7 +1178,7 @@ int TransitTracker::draw_transit_row_(const Row &row, const Trip *trip, int y_of
         int scroll = std::max(0, width - clip_width);
         int offset = std::min(scroll, std::max(0, (t - alert_hold_time) * alert_scroll_speed / 1000));
         this->display_->start_clipping(name_clipping_start, 0, name_clipping_end, this->display_->get_height());
-        this->display_->print(name_clipping_start - offset, y_offset, this->font_, alert_color(alert->level),
+        this->display_->print(name_clipping_start - offset, y_offset, this->font_, alert_color(*alert),
                               display::TextAlign::TOP_LEFT, alert->text.c_str());
         this->display_->end_clipping();
       }

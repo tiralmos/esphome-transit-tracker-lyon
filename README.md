@@ -115,7 +115,7 @@ display:
 
 These extras are off by default and can be switched at runtime (each change reconnects to resubscribe):
 
-- `set_show_alerts(true)`: subscribes to `alerts:subscribe` for the transit rows' lines. A line with an active alert gets a `!` after its name, in the alert's color: red when the line does not run, yellow when it is disrupted, light blue for information. Every 45 seconds or so the alert replaces the destination and scrolls once, then the destination comes back.
+- `set_show_alerts(true)`: subscribes to `alerts:subscribe` for the transit rows' lines. A line with an active alert gets a `!` after its name, in the alert's color: red when the line does not run, yellow when it is disrupted, light blue for information. Every 45 seconds or so the alert replaces the destination and scrolls once, then the destination comes back. An alert the API marks `upcoming` (announced, not started yet) is green, both its `!` and its text; the `!` takes the color of the worst alert in effect when there is one.
 - `set_show_weather(true)`: subscribes to `weather:subscribe` and shows an icon and the temperature on the first bike row, between the station name and the bike counts.
 - `set_temperature_logo(true)`: the Vélo'v logo takes the color of the temperature: icy blue below 0 °C, blue up to 9 °C, green up to 19 °C, orange up to 27 °C, then red.
 - `set_weather_location_from_text("45.7578,4.8320")`: where the weather comes from (Lyon by default).
